@@ -14,11 +14,14 @@ using Media = System.Windows.Media;
 // The name notifications and Task Manager show, in place of "ThemeToggle.exe".
 [assembly: System.Reflection.AssemblyTitle("Theme Toggle")]
 [assembly: System.Reflection.AssemblyProduct("Theme Toggle")]
+[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
 
 static class ThemeToggle
 {
     const string Key = @"HKEY_CURRENT_USER\SOFTWARE\Microsoft\Windows\CurrentVersion\Themes\Personalize";
     const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";  // under HKEY_CURRENT_USER
+    // Where Task Manager and Settings record that a login item was turned off, leaving its Run entry in place.
+    const string StartupApprovedKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";  // under HKEY_CURRENT_USER
     const string AppSubKey = @"SOFTWARE\ThemeToggle";  // under HKEY_CURRENT_USER
     const string AppKey = @"HKEY_CURRENT_USER\" + AppSubKey;
     // Set by install.cmd and uninstall.cmd to close the running copy, so it removes its tray icon on the way out.
@@ -36,7 +39,7 @@ static class ThemeToggle
     // Where the sun is judged from: the main city of each Windows time zone, as latitude and longitude.
     // Generated from Windows' timezoneMapping.xml (each zone's main IANA zone) and tzdata's zone.tab.
     // One city per zone, so sunrise can be up to about an hour off across a wide zone (Mumbai against Kolkata).
-    // The menu names the city, and a Location value in the app's registry key replaces it (see README).
+    // The menu names the city, and a Location value in the app's registry key replaces it (see CustomPlace).
     static readonly System.Collections.Generic.Dictionary<string, Place> Places = new System.Collections.Generic.Dictionary<string, Place>
     {
         { "UTC-11", new Place("Pago Pago", -14.3, -170.7) },  // Pacific/Pago_Pago
@@ -239,6 +242,12 @@ static class ThemeToggle
         return (Registry.GetValue(Key, "SystemUsesLightTheme", 1) as int? ?? 1) != 0;
     }
 
+    // The mode for apps, which Settings can set apart from the one for Windows.
+    static bool AppsLight()
+    {
+        return (Registry.GetValue(Key, "AppsUseLightTheme", 1) as int? ?? 1) != 0;
+    }
+
     static void Set(bool light)
     {
         Registry.SetValue(Key, "AppsUseLightTheme", light ? 1 : 0, RegistryValueKind.DWord);
@@ -324,7 +333,7 @@ static class ThemeToggle
         bool up = SunUp(DateTime.UtcNow, place.Lat, place.Lon);
         if (up == sunWasUp) return;
         SaveSunWasUp(up);
-        if (up != IsLight()) Apply(tray, up);
+        if (up != IsLight() || up != AppsLight()) Apply(tray, up);
     }
 
     // Tells running programs and the taskbar to repaint. Can block for seconds if another program is slow to answer.
@@ -650,9 +659,29 @@ static class ThemeToggle
         }
     }
 
+    static bool StartsAtLogin()
+    {
+        if (Registry.GetValue(@"HKEY_CURRENT_USER\" + RunKey, "ThemeToggle", null) == null) return false;
+        // The first byte is odd when the item is turned off, and the value is missing until it is first changed there.
+        byte[] approved = Registry.GetValue(@"HKEY_CURRENT_USER\" + StartupApprovedKey, "ThemeToggle", null) as byte[];
+        return approved == null || approved.Length == 0 || (approved[0] & 1) == 0;
+    }
+
+    static void SetStartsAtLogin(bool on)
+    {
+        using (RegistryKey run = Registry.CurrentUser.CreateSubKey(RunKey))
+        {
+            if (on) run.SetValue("ThemeToggle", "\"" + Application.ExecutablePath + "\"");
+            else run.DeleteValue("ThemeToggle", false);
+        }
+        // Otherwise an item turned off in Task Manager would stay off.
+        using (RegistryKey approved = Registry.CurrentUser.OpenSubKey(StartupApprovedKey, true))
+            if (approved != null) approved.DeleteValue("ThemeToggle", false);
+    }
+
     static void ShowMenu(NotifyIcon tray)
     {
-        bool atLogin = Registry.GetValue(@"HKEY_CURRENT_USER\" + RunKey, "ThemeToggle", null) != null;
+        bool atLogin = StartsAtLogin();
         bool sun = SunScheduleOn();
         int choice;
         using (Flyout menu = new Flyout(IsLight()))
@@ -667,18 +696,20 @@ static class ThemeToggle
             choice = menu.Choice;
         }
 
-        if (choice == 1)
-            using (RegistryKey run = Registry.CurrentUser.CreateSubKey(RunKey))
-            {
-                if (atLogin) run.DeleteValue("ThemeToggle", false);
-                else run.SetValue("ThemeToggle", "\"" + Application.ExecutablePath + "\"");
-            }
+        if (choice == 1) SetStartsAtLogin(!atLogin);
         if (choice == 3)
         {
             Registry.SetValue(AppKey, "SunSchedule", sun ? 0 : 1, RegistryValueKind.DWord);
             CheckSun(tray);  // turning it on applies the current theme at once
         }
         if (choice == 2) Application.Exit();
+    }
+
+    static void ShowWhereIconIs(NotifyIcon tray, string title)
+    {
+        tray.ShowBalloonTip(5000, title,
+            "Click the sun to switch between light and dark, or right-click it for options. "
+            + "If it's not on the taskbar, it's under the ^ arrow.", ToolTipIcon.None);
     }
 
     static void ShowError(string message)
@@ -727,7 +758,8 @@ static class ThemeToggle
 
         // Toggle once and exit with no icon: used to test the build from a command line.
         if (args.Length > 0 && args[0] == "--toggle") { Set(!IsLight()); Broadcast(); return; }
-        if (args.Length > 0 && args[0] == "--selftest") Environment.Exit(SelfTest() ? 0 : 1);
+        // install.cmd reads these exit codes. 1 is left out because Windows gives it when it will not run the exe at all.
+        if (args.Length > 0 && args[0] == "--selftest") Environment.Exit(!HasIconFont() ? 2 : !SelfTest() ? 3 : 0);
 
         if (!HasIconFont())
         {
@@ -751,12 +783,7 @@ static class ThemeToggle
             {
                 SynchronizationContext ui = new WindowsFormsSynchronizationContext();
                 OnSignal(exitSignal, ui, Application.Exit);
-                OnSignal(showSignal, ui, delegate
-                {
-                    tray.ShowBalloonTip(5000, "Theme Toggle is already running",
-                        "Click the sun to switch between light and dark, or right-click it for options. "
-                        + "If it's not on the taskbar, it's under the ^ arrow.", ToolTipIcon.None);
-                });
+                OnSignal(showSignal, ui, delegate { ShowWhereIconIs(tray, "Theme Toggle is already running"); });
                 tray.Text = "Toggle light/dark mode";
                 tray.MouseClick += delegate(object sender, MouseEventArgs e)
                 {
@@ -776,6 +803,12 @@ static class ThemeToggle
                 SystemEvents.UserPreferenceChanged += onChange;
                 Refresh(tray);
                 tray.Visible = true;
+                // Once per install, because Windows 11 hides new tray icons. uninstall.cmd removes the value with the key.
+                if (Registry.GetValue(AppKey, "Welcomed", null) == null)
+                {
+                    ShowWhereIconIs(tray, "Theme Toggle is running");
+                    Registry.SetValue(AppKey, "Welcomed", 1, RegistryValueKind.DWord);
+                }
                 Application.Run();
                 SystemEvents.UserPreferenceChanged -= onChange;
             }

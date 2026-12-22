@@ -11,8 +11,12 @@ if not exist "%dir%" mkdir "%dir%"
 rem Compiled to a side file first, so a compile error leaves the running copy alone.
 set "framework=%WINDIR%\Microsoft.NET\Framework64\v4.0.30319"
 "%framework%\csc.exe" /nologo /target:winexe /optimize "/win32icon:%~dp0ThemeToggle.ico" "/lib:%framework%\WPF" /r:WindowsBase.dll,PresentationCore.dll,PresentationFramework.dll "/out:%new%" "%~dp0ThemeToggle.cs" || goto :fail
-rem Checks the sunrise maths against known times before the running copy is touched.
-"%new%" --selftest || (echo Self-test failed.& goto :fail)
+rem Checks for Windows 11, and the sunrise maths against known times, before the running copy is touched.
+"%new%" --selftest
+set "result=%errorlevel%"
+if "%result%"=="2" (echo Theme Toggle needs Windows 11.& goto :fail)
+if "%result%"=="3" (echo Self-test failed.& goto :fail)
+if not "%result%"=="0" (echo Windows did not run the new build. Smart App Control blocks unsigned apps like this one, see the README.& goto :fail)
 rem Asks the running copy to close, so it removes its tray icon (a killed one leaves a dead icon until hovered).
 rem Stops only the installed copy if it is still running 5 seconds later, such as a build from before the signal existed.
 powershell -NoProfile -Command "$s = $null; if ([Threading.EventWaitHandle]::TryOpenExisting('ThemeToggle.Exit', [ref]$s)) { [void]$s.Set() }; Get-Process ThemeToggle -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($env:dir + '\', 'OrdinalIgnoreCase') } | ForEach-Object { if (-not $_.WaitForExit(5000)) { $_.Kill(); [void]$_.WaitForExit(5000) } }"
@@ -31,6 +35,9 @@ exit /b 0
 
 :fail
 echo Install failed, see the message above.
+rem Leaves nothing behind when there is no installed copy: rmdir without /s only removes an empty folder.
+if exist "%new%" del "%new%"
+rmdir "%dir%" 2>nul
 rem Keeps a double-clicked window open long enough to read the error.
 pause
 exit /b 1
